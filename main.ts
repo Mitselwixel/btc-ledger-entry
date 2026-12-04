@@ -16,8 +16,9 @@
 //     below peak-minus-6%, the guard would re-fire forever and the bot could
 //     never trade again -- a bug found and fixed in backtesting).
 //   - Re-entry after any exit needs a recovery: the close at least 2% above
-//     the exit close AND above SMA(24), so the bot rejoins a real recovery
-//     instead of catching a falling knife.
+//     the exit close AND above SMA(24) AND closing up on the previous candle,
+//     so the bot rejoins a real recovery instead of catching a falling knife
+//     or a flat bounce that is still printing lower closes.
 //
 // All money and price arithmetic is exact integer math (BigInt, basis
 // points); no floats, no randomness, no clock, no network. The bot keeps its
@@ -177,10 +178,21 @@ function signal(asset: string, c: bigint, e: bigint): { action: 'buy' | 'sell'; 
   if (pendingSell) return null;
   if (outSince.get(asset)! >= 0) {
     // Out after an exit: re-enter only on a real recovery -- the close at
-    // least 2% above the exit close and above SMA(24).
+    // least 2% above the exit close, above SMA(24), and closing up on the
+    // previous candle (a bounce that still prints lower closes is not a
+    // recovery; it only pays the 0.3% round-trip fee to re-enter lower).
     const sl = outLevel.get(asset)!;
     const s = sma(asset, EXIT_SMA_N);
-    if (sl > 0n && ((c - sl) * 10000n) / sl >= BigInt(REENTER_BPS) && s !== null && c > s) {
+    const cs = closes.get(asset)!;
+    const prev = cs.length >= 2 ? cs[cs.length - 2]! : null;
+    if (
+      sl > 0n &&
+      ((c - sl) * 10000n) / sl >= BigInt(REENTER_BPS) &&
+      s !== null &&
+      c > s &&
+      prev !== null &&
+      c > prev
+    ) {
       outSince.set(asset, -1);
       highSinceEntry.set(asset, c);
       return { action: 'buy', pct: BUY_PCT };

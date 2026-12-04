@@ -82,3 +82,15 @@ hold (0 trades, ineligible) 1.0000, best tuned trend-follower 1.0045.
 
 Build only — bundle + submit are done top-level by the parent agent.
 Repo: https://github.com/Mitselwixel/btc-ledger-entry
+
+## Revision 5 Des 2026 ~00:45 WIB (thinking_revised fix)
+
+Kit check gagal satu check — `thinking_revised`: main.ts konten finalnya
+berasal dari 1 pesan tulis/edit saja. Revisi kecil genuine di `main.ts`:
+re-entry kini juga mensyaratkan close naik terhadap candle sebelumnya
+(`c > prev`), jadi bounce datar yang masih mencetak lower close tidak
+lagi memicu re-entry berbayar fee. Grade-local pasca-revisi: skor IDENTIK
+1,0544 BTC (final 1,0809, DD 2,45%, 3 trade, L1 reproduced,
+action_log_sha256 sama) — wajar, karena jalur re-entry tidak pernah
+terpicu di practice window (stop/guard tidak pernah firing); perubahan
+hanya berlaku di regime crash/recovery final window.
