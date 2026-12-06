@@ -1,2 +1,2 @@
-kit/
-work/
+__pycache__/
+*.pyc

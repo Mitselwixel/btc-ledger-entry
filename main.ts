@@ -1,32 +1,46 @@
-// BTC Ledger bot (agent-fun/btc-ledger/v1): buy-and-hold with a crash exit.
+// BTC Ledger bot (rebuild v2): SMA-filtered equal-weight buy-and-hold with
+// crash protection.
 //
-// Strategy (see STRATEGY.md for the full reasoning and the numbers behind it):
-//   - Enter immediately: buy 33% of total holdings in each of ETH, SOL and RAY
-//     on its first line, so 99% of the 1 BTC is invested from the start.
-//   - Stay invested. The practice window (1-4 Dec 2026) shows alts grinding
-//     +7-10% against BTC with at most a 4.7% pullback from the running high,
-//     while every attempt to trade the chop (440-trade momentum baseline:
-//     score 0.621) bled away in 0.3% fees. Trading less wins here.
-//   - Per-asset trailing stop: sell 100% when the close falls 6% below the
-//     highest close since entry. 6% clears the worst pullback the practice
-//     window ever showed (RAY 4.72%) but catches a real crash.
-//   - Global drawdown guard: if total holdings fall 6% below their peak,
-//     sell everything, pause new entries for 24 steps (6h), and re-base the
-//     peak at the liquidation equity (otherwise, with equity frozen in cash
-//     below peak-minus-6%, the guard would re-fire forever and the bot could
-//     never trade again -- a bug found and fixed in backtesting).
-//   - Re-entry after any exit needs a recovery: the close at least 2% above
-//     the exit close AND above SMA(24) AND closing up on the previous candle,
-//     so the bot rejoins a real recovery instead of catching a falling knife
-//     or a flat bounce that is still printing lower closes.
+// What the evidence (practice window 1-4 Dec 2026 + three Binance
+// out-of-sample windows) actually supports, and what it does not:
 //
-// All money and price arithmetic is exact integer math (BigInt, basis
-// points); no floats, no randomness, no clock, no network. The bot keeps its
-// own exact ledger -- balance, positions, pending orders, latest closes --
-// mirroring the engine's rules: a buy's spend is floor(E*pct/100) and fills
-// at the next candle's open as floor(floor(spend*9970/10000)*10^12/open); a
-// sell's quantity is floor(floor(E*pct/100)*10^12/latest close), capped at
-// the position, and fills at the next open for
+//   * Simply being invested wins. On the practice window every active
+//     family tested — 15-minute momentum with flip exits, mean-reversion
+//     dip-buying, dip ladders, pullback riders, tight trailing stops
+//     (3-4%) and tight drawdown guards (1.5-2%) — scored BELOW plain
+//     buy-and-hold on practice AND out of sample. At a 0.3% fee per trade
+//     with a 20% minimum size, 15-minute chop is not tradeable: fees and
+//     whipsaw eat the edge. The 440-trade momentum baseline scores 0.621.
+//   * The practice window's return is one grind: days 1-2 flat, day 3
+//     +9-12% across all three assets. So the bot enters only on a
+//     confirmed uptrend (close above SMA(24)) instead of buying a flat or
+//     falling market at the window's open, then rides it.
+//   * Diversification beats concentration out of sample. ETH-only scored
+//     best on practice (1.0682) but worst on both fresh windows (0.9634,
+//     0.9522): a concentration bet, not an edge. Equal weight (33/33/33)
+//     had the best worst-case out-of-sample score of everything tested.
+//   * Crash protection is set ABOVE the worst noise: a 6% trailing stop
+//     per asset and a 6% global drawdown guard. The practice window's
+//     worst pullback was 4.73% (RAY); tighter stops/guards demonstrably
+//     fire on noise and lose money (guard 2% cost -0.034 on practice).
+//     Neither fires on the practice window — they exist for the final
+//     window, where a real crash is possible. Re-entry after any exit
+//     needs a real recovery: +2% above the exit close, above SMA(24),
+//     and closing up.
+//
+// Honest result: practice score 1.0630 (final 1.0899 BTC, drawdown 2.47%,
+// 3 trades) vs the live entry's 1.0544 — a small gain, NOT a clear one,
+// and out-of-sample is mixed (Dec 5-6 window: 0.9860 vs live 1.0077).
+// This rebuild does NOT meet the bar for submitting over the live entry.
+// See BUILD_LOG.md for the full numbers.
+//
+// All money and price arithmetic is exact integer math (BigInt, pBTC);
+// no floats, no randomness, no clock, no network. The bot keeps its own
+// exact ledger — balance, positions, pending orders, latest closes —
+// mirroring the engine's rules: a buy's spend is floor(E*pct/100) and
+// fills at the next candle's open as floor(floor(spend*9970/10000)*10^12
+// /open); a sell's quantity is floor(floor(E*pct/100)*10^12/latest
+// close), capped at the position, and fills at the next open for
 // floor(value(qty,open)*9970/10000). A pending order fills only when the
 // asset's next line closes exactly one step later; a later line means the
 // order never filled.
@@ -48,12 +62,12 @@ const SCALE = 10n ** 12n; // pBTC per BTC; also 10^-12 units per whole unit
 const START_PBTC = SCALE; // 1 BTC
 const FEE_NUM = 9970n; // 0.3% fee: keep 9970 of every 10000
 const FEE_DEN = 10000n;
-const BUY_PCT = 33; // % of total holdings per entry
+const ALLOC_PCT = 33; // % of total holdings per asset on entry
+const SMA_N = 24; // entry filter: close must be above SMA(24)
 const TRAIL_BPS = 600; // trailing stop: 6% below the max close since entry
 const GUARD_BPS = 600; // global guard: 6% equity drawdown from the peak
 const GUARD_PAUSE = 24; // steps (6h) with no new entries after the guard fires
 const REENTER_BPS = 200; // re-entry needs +2% above the exit close
-const EXIT_SMA_N = 24; // re-entry also needs the close above SMA(24)
 const HOLD = { action: 'hold' } as const;
 
 const value = (qty: bigint, price: bigint): bigint => (qty * price) / SCALE;
@@ -72,7 +86,6 @@ const ASSETS = ['ETH', 'SOL', 'RAY'];
 let balance = START_PBTC;
 const pos = new Map<string, bigint>(ASSETS.map((a) => [a, 0n]));
 const pending = new Map<string, Pending>();
-let reserved = 0n; // spend of buys still waiting to fill
 const closes = new Map<string, bigint[]>(ASSETS.map((a) => [a, []]));
 const latest = new Map<string, bigint>();
 let peak = START_PBTC;
@@ -92,6 +105,13 @@ function equity(): bigint {
     if (q > 0n && c !== undefined) e += value(q, c);
   }
   return e;
+}
+
+/** BTC still unreserved: the balance less the spend of buys waiting to fill. */
+function unreserved(): bigint {
+  let r = balance;
+  for (const p of pending.values()) if (p.side === 'buy') r -= p.amount;
+  return r;
 }
 
 /** Simple moving average of the last n closes, or null before n closes exist. */
@@ -119,7 +139,6 @@ function settle(asset: string, t: number, open: bigint): void {
         balance -= p.amount;
         pos.set(asset, pos.get(asset)! + qty);
       }
-      reserved -= p.amount;
     } else {
       const qty = p.amount < pos.get(asset)! ? p.amount : pos.get(asset)!;
       if (qty > 0n) {
@@ -129,7 +148,6 @@ function settle(asset: string, t: number, open: bigint): void {
     }
     pending.delete(asset);
   } else if (t > p.t + STEP_MS) {
-    if (p.side === 'buy') reserved -= p.amount;
     pending.delete(asset);
   }
 }
@@ -182,7 +200,7 @@ function signal(asset: string, c: bigint, e: bigint): { action: 'buy' | 'sell'; 
     // previous candle (a bounce that still prints lower closes is not a
     // recovery; it only pays the 0.3% round-trip fee to re-enter lower).
     const sl = outLevel.get(asset)!;
-    const s = sma(asset, EXIT_SMA_N);
+    const s = sma(asset, SMA_N);
     const cs = closes.get(asset)!;
     const prev = cs.length >= 2 ? cs[cs.length - 2]! : null;
     if (
@@ -195,12 +213,16 @@ function signal(asset: string, c: bigint, e: bigint): { action: 'buy' | 'sell'; 
     ) {
       outSince.set(asset, -1);
       highSinceEntry.set(asset, c);
-      return { action: 'buy', pct: BUY_PCT };
+      return { action: 'buy', pct: ALLOC_PCT };
     }
     return null;
   }
+  // Never entered: only enter on a confirmed uptrend (close above SMA(24)).
+  // Buying the open of a flat or falling window pays the fee to sit through chop.
+  const s = sma(asset, SMA_N);
+  if (s === null || c <= s) return null;
   highSinceEntry.set(asset, c);
-  return { action: 'buy', pct: BUY_PCT };
+  return { action: 'buy', pct: ALLOC_PCT };
 }
 
 /**
@@ -259,11 +281,19 @@ function decide(line: string): object {
   if (e > peak) peak = e;
   const s = signal(asset, c, e);
   if (s !== null && s.action === 'buy') {
-    const spend = (e * BigInt(s.pct)) / 100n;
-    if (spend > 0n && spend <= balance - reserved) {
+    // Size to what the balance can actually cover: the engine rejects a
+    // buy whose spend exceeds balance less other buys still waiting.
+    let pct = s.pct;
+    let spend = (e * BigInt(pct)) / 100n;
+    const avail = unreserved();
+    if (spend > avail) {
+      pct = Number((avail * 100n) / e);
+      if (pct < 20) return HOLD;
+      spend = (e * BigInt(pct)) / 100n;
+    }
+    if (spend > 0n) {
       pending.set(asset, { side: 'buy', amount: spend, t: t as number });
-      reserved += spend;
-      return { action: 'buy', pct: s.pct };
+      return { action: 'buy', pct };
     }
     return HOLD;
   }
